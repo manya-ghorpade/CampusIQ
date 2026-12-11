@@ -1,0 +1,27 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.pytest-tmp/
+.env
+*.py[cod]
+data/*.db
+data/models/*
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+# Additional environment files
+.env.*
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Other databases
+*.sqlite
+*.sqlite3
+
+# IDE settings
+.vscode/
+
+# Python type-checking cache
+.mypy_cache/

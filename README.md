@@ -1,0 +1,100 @@
+# Agentic AI-Based Campus Placement Intelligence System
+
+A local Streamlit application for placement data ingestion, versioned history, schema-aware analytics, student search, and Random Forest placement estimates. SQLite stores the working dataset. LangGraph and Ollama are optional integrations; the application remains usable without a local LLM.
+
+## Problem and objectives
+
+Placement teams receive changing spreadsheets and need a reliable way to validate updates, preserve history, examine outcomes, search records, and assess placement patterns. This app provides transactional CSV/Excel imports, a durable student and upload history, automatic analytics after successful imports, safe natural-language filters, and an evaluated supervised model.
+
+## Architecture
+
+Streamlit calls small Python services. `services/upload_service.py` validates and upserts inside SQLite transactions, writes student change history and a dated snapshot, then triggers analytics only after commit. Analytics calculate facts with Pandas; a bounded Ollama planning request may select additional supported analyses, and is optional. `agents/supervisor.py` uses a LangGraph graph when installed and a deterministic fallback otherwise. LLM output can select from an allowlist; it never supplies SQL or Python for execution. Search accepts validated field/operator/value filters and never executes generated SQL.
+
+## Agents and workflows
+
+- **Central Supervisor:** LangGraph dispatcher for analytics, search, and model training.
+- **Data Processing Agent:** upload parsing, validation, duplicate detection, transactional upsert, and snapshot creation (implemented as the ingestion service used by the UI).
+- **Autonomous Analytics Agent:** schema-aware calculated summaries, optional Ollama plan, historical comparisons, report persistence, and upload-triggered execution.
+- **Student Search Agent:** Llama 3.2 maps natural-language requests to validated field/operator/value filters; rule-based interpretation is the offline fallback. Structured filters stay deterministic.
+- **Prediction Agent:** Random Forest pipeline with preprocessing, holdout metrics, confusion matrix, baseline, and feature importance.
+
+## Technology
+
+Python, Streamlit, SQLite, Pandas, NumPy, OpenPyXL, scikit-learn, Plotly, LangGraph, Ollama, and Llama 3.2. The Ollama planner uses JSON output and only chooses among existing analysis names. It does not calculate factual metrics.
+
+## Dataset and fields
+
+Initial dataset: [Kaggle Campus Recruitment dataset](https://www.kaggle.com/datasets/benroshan/factors-affecting-campus-placement). The Kaggle artifact itself is not bundled. Common published columns include `sl_no`, `gender`, `ssc_p`, `ssc_b`, `hsc_p`, `hsc_b`, `hsc_s`, `degree_p`, `degree_t`, `workex`, `etest_p`, `specialisation`, `mba_p`, `status`, and `salary`; the app inspects the uploaded file and only uses fields it actually finds. `sl_no` is treated as a dataset record identifier, not a verified institutional student number. Replace it with the institution's stable ID before operational use. Missing salaries for unplaced students remain missing.
+
+Download `Placement_Data_Full_Class.csv` from Kaggle and place it in `data/raw/`. If Kaggle access is unavailable, download it manually after signing in. Never put private student information in Git. Sample update generation is explicitly labelled synthetic and requires a seed CSV.
+
+## Structure
+
+```text
+app.py                    Streamlit dashboard (7 sections)
+agents/                   Supervisor and agent entry points
+config/                   Environment based settings
+database/                 SQLite schema, initialization, access
+services/                 Import, analytics, and search services
+ml/                       Random Forest training and prediction
+workflows/                Workflow entry points
+utils/                    Synthetic update utility
+tests/                    Automated service and model tests
+data/raw/                 User supplied source data (ignored by Git)
+data/models/               Trained model artifact (ignored by Git)
+```
+
+## Windows PowerShell setup
+
+```powershell
+cd C:\Users\User\OneDrive\Desktop\Campus_Recruitment_Data_Analysis
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+Copy-Item .env.example .env
+streamlit run app.py
+```
+
+The project was implemented and exercised with Python 3.13. Set `DATABASE_PATH`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `MAX_ANALYTICS_INVESTIGATIONS`, and `MAX_UPLOAD_MB` in `.env` as needed. SQLite initializes automatically.
+
+### Ollama and Llama 3.2 (optional)
+
+Install Ollama for Windows, then run:
+
+```powershell
+ollama pull llama3.2
+ollama serve
+```
+
+The analytics workflow uses Ollama only to choose optional analyses from a strict allowlist. If Ollama is unavailable, deterministic analysis and reports continue, and the report records the fallback. The code does not rely on model tool calling.
+
+### Train and use the model
+
+Start the application, upload a dataset containing a placement target and supported pre-placement features, then open **Placement Prediction** and choose **Train / evaluate Random Forest**. The pipeline and metrics are stored in `data/models/placement_model.joblib`. Salary is never used as a placement feature because it is a post-outcome field. Predictions are estimates, not guarantees.
+
+### Dashboard usage
+
+Use **Data Upload** to inspect a file preview and validation errors before import. Incremental updates insert and revise matched IDs. Full snapshot marks rows absent from the supplied cohort as inactive while retaining their database and change history; only rows in the new file count as the current cohort. No student record is deleted. Successful imports automatically create a snapshot and analytics report. **Student Search** uses Llama 3.2 via Ollama to map natural-language requests into validated filters when available, then uses the constrained local rule parser if Ollama is offline. Other pages show current, historical, model, and report data.
+
+### Synthetic update utility
+
+```powershell
+python -m utils.generate_simulated_updates data\raw\Placement_Data_Full_Class.csv --output data\sample
+```
+
+Generated records are artificial demonstrations and must not be described as institutional outcomes.
+
+### Tests
+
+```powershell
+pytest -q
+```
+
+## Database tables
+
+`students` stores normalized fields, the full source row as JSON, and an active-cohort flag. `upload_history` records file, mode, status, and counts. `student_history` records created/changed rows per upload. `daily_analytics` records one snapshot per successful import. `analytics_reports` stores timestamped JSON findings. Foreign keys are enabled. SQLite FTS5 is initialized when available; search remains functional without the extension.
+
+## Limitations and future work
+
+No Kaggle data was bundled; the initial schema and model metrics depend on a real upload. The supplied public dataset is small and uses a serial number, not a real student identity. Natural-language search currently handles common constrained intents rather than arbitrary questions. FTS5 is optional. LLM agent planning depends on Ollama availability and does not replace calculated analysis. Full snapshot intentionally does not delete missing IDs. Future work can add institution-approved identity mapping, explicit reconciliation/retirement workflows, richer date-specific cohort models, access control, and stronger evaluation on representative institutional data.
