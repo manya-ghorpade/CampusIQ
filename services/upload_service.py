@@ -44,7 +44,7 @@ def read_upload(name, content):
     if suffix==".csv": return pd.read_csv(content)
     if suffix in (".xlsx", ".xls"): return pd.read_excel(content, engine="openpyxl")
     raise ValueError("Unsupported file type. Upload CSV or XLSX.")
-def process_upload(df, filename="upload.csv", mode="incremental", db_path=None):
+def process_upload(df, filename="upload.csv", mode="incremental", db_path=None, trigger_analytics=True):
     initialize(db_path); errors,mapping=validate_frame(df)
     if errors: return {"ok":False,"errors":errors,"inserted":0,"updated":0,"rejected":len(df)}
     if mode not in ("incremental","full_snapshot"): raise ValueError("Unknown import mode")
@@ -83,8 +83,10 @@ def process_upload(df, filename="upload.csv", mode="incremental", db_path=None):
             conn.rollback()
             conn.execute("INSERT INTO upload_history(filename,uploaded_at,upload_status,import_mode,rejected_count,summary) VALUES(?,?, 'failed', ?,?,?)",(Path(filename).name,now,mode,len(df),str(exc)))
             return {"ok":False,"errors":[f"Import rolled back: {exc}"],"inserted":0,"updated":0,"rejected":len(df)}
-    from services.analytics_service import run_analytics
-    report=run_analytics(upload_id,db_path=db_path,automatic=True)
+    report=None
+    if trigger_analytics:
+        from services.analytics_service import run_analytics
+        report=run_analytics(upload_id,db_path=db_path,automatic=True)
     return {"ok":True,"upload_id":upload_id,"inserted":inserted,"updated":updated,"rejected":0,"report":report}
 def _number(v):
     try: return float(v) if v not in (None,"") else None

@@ -1,6 +1,6 @@
 # Agentic AI-Based Campus Placement Intelligence System
 
-A local Streamlit application for placement data ingestion, versioned history, schema-aware analytics, student search, and Random Forest placement estimates. SQLite stores the working dataset. LangGraph and Ollama are optional integrations; the application remains usable without a local LLM.
+A local Streamlit application for placement data ingestion, versioned history, schema-aware analytics, student search, and Random Forest placement estimates. SQLite stores the working dataset. LangGraph is required for the application workflows; Ollama is optional, and deterministic analytics and search fallbacks remain available without a local LLM.
 
 ## Problem and objectives
 
@@ -8,11 +8,13 @@ Placement teams receive changing spreadsheets and need a reliable way to validat
 
 ## Architecture
 
-Streamlit calls small Python services. `services/upload_service.py` validates and upserts inside SQLite transactions, writes student change history and a dated snapshot, then triggers analytics only after commit. Analytics calculate facts with Pandas; a bounded Ollama planning request may select additional supported analyses, and is optional. `agents/supervisor.py` uses a LangGraph graph when installed and a deterministic fallback otherwise. LLM output can select from an allowlist; it never supplies SQL or Python for execution. Search accepts validated field/operator/value filters and never executes generated SQL.
+Streamlit submits upload, analytics, search, and prediction operations to `agents/supervisor.py`. Its compiled LangGraph has distinct supervisor, data-processing, autonomous-analytics, student-search, prediction, and response nodes. The supervisor routes explicit operations deterministically and returns a structured state with agent output, status, errors, and execution history. A successful upload runs the data transaction and snapshot first, then follows a conditional graph edge to analytics; a failed upload skips analytics. Analytics errors are reported separately because the import may already be committed. If LangGraph is unavailable, the workflow returns an orchestration error instead of silently bypassing the graph.
+
+The nodes reuse the existing agent classes and services. Analytics calculate facts with Pandas; an optional Ollama request may choose additional supported analyses from an allowlist. Search asks Ollama to interpret natural language into validated field/operator/value filters when available, with the existing rules fallback offline. No LLM output is executed as SQL or Python. Prediction uses the existing Random Forest pipeline and excludes salary as a pre-placement feature.
 
 ## Agents and workflows
 
-- **Central Supervisor:** LangGraph dispatcher for analytics, search, and model training.
+- **Central Supervisor:** LangGraph workflow that routes uploads, analytics, search, and prediction operations through separate nodes, collects results, tracks status, and captures agent errors.
 - **Data Processing Agent:** upload parsing, validation, duplicate detection, transactional upsert, and snapshot creation (implemented as the ingestion service used by the UI).
 - **Autonomous Analytics Agent:** schema-aware calculated summaries, optional Ollama plan, historical comparisons, report persistence, and upload-triggered execution.
 - **Student Search Agent:** Llama 3.2 maps natural-language requests to validated field/operator/value filters; rule-based interpretation is the offline fallback. Structured filters stay deterministic.
@@ -75,7 +77,7 @@ Start the application, upload a dataset containing a placement target and suppor
 
 ### Dashboard usage
 
-Use **Data Upload** to inspect a file preview and validation errors before import. Incremental updates insert and revise matched IDs. Full snapshot marks rows absent from the supplied cohort as inactive while retaining their database and change history; only rows in the new file count as the current cohort. No student record is deleted. Successful imports automatically create a snapshot and analytics report. **Student Search** uses Llama 3.2 via Ollama to map natural-language requests into validated filters when available, then uses the constrained local rule parser if Ollama is offline. Other pages show current, historical, model, and report data.
+Use **Data Upload** to inspect a file preview and validation errors before import. Incremental updates insert and revise matched IDs. Full snapshot marks rows absent from the supplied cohort as inactive while retaining their database and change history; only rows in the new file count as the current cohort. No student record is deleted. Successful imports create a snapshot and then route to analytics through the LangGraph supervisor. If analytics fails after the import commits, the UI reports that separately from upload status. **Student Search** uses the configured Ollama model (default `llama3.2`) to map natural-language requests into validated filters when available, then uses the constrained local rule parser if Ollama is offline. Other pages show current, historical, model, and report data.
 
 ### Synthetic update utility
 

@@ -3,10 +3,8 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 from database.db import initialize, connect, frame
-from services.upload_service import process_upload, read_upload, validate_frame
-from services.analytics_service import latest_report, run_analytics
-from services.search_service import search_students
-from ml.train_model import train, predict
+from services.upload_service import read_upload, validate_frame
+from agents.supervisor import run_workflow
 from config.settings import DATABASE_PATH, MAX_UPLOAD_MB
 
 st.set_page_config(page_title="Placement Intelligence",page_icon="🎓",layout="wide")
@@ -86,15 +84,31 @@ elif page=="Data Upload":
                 if errs:
                     for err in errs: st.error(err)
                 if st.button("Validate and import",type="primary",disabled=bool(errs)):
-                    result=process_upload(preview,file.name,mode)
-                    if result["ok"]: st.success(f"Import complete · {result['inserted']} inserted · {result['updated']} updated. Analytics ran automatically."); show_report(result["report"])
-                    else: st.error("Import failed; database changes were not applied."); st.write(result["errors"])
+                    workflow=run_workflow("upload",dataframe=preview,filename=file.name,file_size=file.size,mode=mode)
+                    result=workflow.get("agent_output",{}).get("upload",{})
+                    if result.get("ok"):
+                        st.success(f"Import complete · {result['inserted']} inserted · {result['updated']} updated.")
+                        if workflow.get("workflow_status")=="partial_failure":
+                            st.error("The upload was saved, but automatic analytics failed.")
+                            st.caption(workflow.get("analytics_error") or workflow.get("agent_output",{}).get("analytics_error",""))
+                        else: st.info("Automatic analytics completed.")
+                        report=workflow.get("agent_output",{}).get("analytics_report")
+                        if report: show_report(report)
+                    else:
+                        st.error("Import failed; database changes were not applied.")
+                        st.write(result.get("errors",[workflow.get("error_message","Workflow failed.")]))
             except Exception as e: st.error(f"Could not read file: {e}")
     st.subheader("Recent uploads"); st.dataframe(uploads(),use_container_width=True,hide_index=True)
 elif page=="Autonomous Analytics":
     st.title("Autonomous analytics agent")
-    if st.button("Run a fresh analysis"): st.session_state["manual_report"]=run_analytics()
-    report=st.session_state.get("manual_report") or latest_report()
+    if st.button("Run a fresh analysis"):
+        state=run_workflow("analytics")
+        st.session_state["manual_report"]=state.get("agent_output",{}).get("analytics_report")
+        st.session_state["manual_analytics_error"]=state.get("error_message") or state.get("analytics_error")
+    latest_state=run_workflow("latest_report")
+    report=st.session_state.get("manual_report") or latest_state.get("agent_output",{}).get("analytics_report")
+    if st.session_state.get("manual_analytics_error"):
+        st.error("Analytics could not be completed: " + st.session_state["manual_analytics_error"])
     if report:
         show_report(report)
         st.info("Facts are calculated from stored records. LLM planning is optional; if Ollama is offline, deterministic schema-aware analyses remain available.")
@@ -104,7 +118,10 @@ elif page=="Student Search":
     st.caption("Llama 3.2 interprets natural-language searches as validated filters when Ollama responds; local rules are the offline fallback.")
     query=st.text_input("Describe the students you want to find",placeholder="Find students with work experience who are placed")
     if st.button("Search",type="primary"):
-        try: st.session_state["search_results"]=search_students(query=query)
+        try:
+            state=run_workflow("search",query=query)
+            if state.get("workflow_status")=="completed": st.session_state["search_results"]=state.get("agent_output",{}).get("search_results",[])
+            else: st.error(state.get("error_message","Search workflow failed."))
         except Exception as e: st.error(str(e))
     results=st.session_state.get("search_results")
     if results is not None: st.dataframe(pd.DataFrame(results).drop(columns=["payload"],errors="ignore"),use_container_width=True,hide_index=True)
@@ -112,12 +129,18 @@ elif page=="Student Search":
         if not df.empty:
             fields=list(df.columns); field=st.selectbox("Field",fields); op=st.selectbox("Operator",["eq","contains","gt","gte"]); value=st.text_input("Value")
             if st.button("Apply filter"):
-                try: st.dataframe(pd.DataFrame(search_students(filters=[{"field":field,"op":op,"value":float(value) if op in ("gt","gte") else value}])).drop(columns=["payload"],errors="ignore"),use_container_width=True)
+                try:
+                    state=run_workflow("search",filters=[{"field":field,"op":op,"value":float(value) if op in ("gt","gte") else value}])
+                    if state.get("workflow_status")=="completed": st.dataframe(pd.DataFrame(state.get("agent_output",{}).get("search_results",[])).drop(columns=["payload"],errors="ignore"),use_container_width=True)
+                    else: st.error(state.get("error_message","Search workflow failed."))
                 except Exception as e: st.error(str(e))
 elif page=="Placement Prediction":
     st.title("Placement prediction")
     if st.button("Train / evaluate Random Forest",type="primary"):
-        try: st.session_state["model_metrics"]=train()
+        try:
+            state=run_workflow("prediction",action="train")
+            if state.get("workflow_status")=="completed": st.session_state["model_metrics"]=state.get("agent_output",{}).get("prediction_result")
+            else: st.error(state.get("error_message","Training workflow failed."))
         except Exception as e: st.error(f"Training unavailable: {e}")
     m=st.session_state.get("model_metrics")
     if m:
@@ -148,7 +171,10 @@ elif page=="Placement Prediction":
                         else: vals[col]=st.selectbox(col,sorted(df[col].dropna().astype(str).unique()))
                     go=st.form_submit_button("Estimate placement outcome")
                 if go:
-                    result=predict(vals)
+                    state=run_workflow("prediction",action="predict",features=vals)
+                    if state.get("workflow_status")!="completed":
+                        st.error(state.get("error_message","Prediction workflow failed.")); st.stop()
+                    result=state.get("agent_output",{}).get("prediction_result",{})
                     st.success(f"Estimated outcome: {result['prediction']}")
                     if result.get("probabilities"):
                         prob_cols=st.columns(len(result["probabilities"]))
