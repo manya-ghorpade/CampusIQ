@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from config.settings import OLLAMA_BASE_URL, OLLAMA_MODEL
+from config.settings import OLLAMA_BASE_URL, OLLAMA_MODEL, OLLAMA_SEARCH_TIMEOUT_SECONDS
 from database.db import connect, initialize
 
 SEARCH_OPERATORS = {"eq", "contains", "gt", "gte", "lt", "lte", "between"}
@@ -17,7 +17,7 @@ _STOPWORDS = {"find", "show", "all", "the", "students", "student", "who", "with"
 
 def _json_path(field: str) -> str:
     # The path is bound as a SQL value; it is never interpolated into SQL text.
-    return "$."" + field.replace("\\", "\\\\").replace(""", "\\"") + """
+    return chr(36) + chr(46) + json.dumps(field, ensure_ascii=False)
 
 
 def _schema(conn) -> tuple[set[str], set[str]]:
@@ -69,7 +69,7 @@ def _interpret_with_llm(query: str, fields: set[str], numeric_fields: set[str] |
     response = requests.post(
         base + "/api/generate",
         json={"model": OLLAMA_MODEL, "stream": False, "format": "json", "options": {"temperature": 0, "num_predict": 320}, "prompt": _prompt(query, fields, numeric_fields or set())},
-        timeout=(2, 20),
+        timeout=(2, OLLAMA_SEARCH_TIMEOUT_SECONDS),
     )
     response.raise_for_status()
     payload = json.loads(response.json().get("response", "{}"))
@@ -140,17 +140,17 @@ def _rules_interpret(query: str, fields: set[str], numeric_fields: set[str]) -> 
         if between:
             add(field, "between", [float(between.group(1)), float(between.group(2))])
             continue
-        match = re.search(r"\b(above|over|greater than|more than|at least|>=|below|under|less than|at most|<=)\s*\$?\s*(-?\d+(?:\.\d+)?)", segment)
+        match = re.search(r"(?:\b(above|over|greater than|more than|at least|below|under|less than|at most)\b|(>=|<=|>|<))\s*\$?\s*(-?\d+(?:\.\d+)?)", segment)
         if match:
-            word, number = match.group(1), float(match.group(2))
-            op = "gte" if word in {"at least", ">="} else "lte" if word in {"at most", "<="} else "gt" if word in {"above", "over", "greater than", "more than"} else "lt"
+            word, number = match.group(1) or match.group(2), float(match.group(3))
+            op = "gte" if word in {"at least", ">="} else "lte" if word in {"at most", "<="} else "gt" if word in {"above", "over", "greater than", "more than", ">"} else "lt"
             add(field, op, number)
-        elif re.search(r"\b(high|highly|strong)\b", segment) and (field.lower().endswith("_p") or "score" in field.lower()):
+        elif re.search(r"\b(high|highly|strong)\b", text) and (field.lower().endswith("_p") or "score" in field.lower()):
             # For percentage/score fields, the transparent deterministic
             # interpretation of "high" is 70 or above.
             add(field, "gte", 70)
 
-    work_field = next((aliases[x] for x in ("work experience", "workex", "work experience") if x in aliases), None)
+    work_field = next((name for name in ("workex", "work_experience", "work experience") if name in fields), None)
     if work_field and re.search(r"\b(work experience|workex)\b", text):
         if re.search(r"\b(no|without|never)\s+(work experience|workex)\b|\bwithout work experience\b", text):
             add(work_field, "eq", "No")
@@ -193,6 +193,7 @@ def _validate_plan(raw: Any, fields: set[str], numeric_fields: set[str]) -> dict
             raise ValueError("Each search filter must be an object.")
         field = item.get("field")
         op = item.get("op", item.get("operator"))
+        op = {"=": "eq", "==": "eq", ">": "gt", ">=": "gte", "<": "lt", "<=": "lte"}.get(op, op)
         value = item.get("value")
         if not isinstance(field, str) or field not in fields:
             raise ValueError(f"Field '{field}' is unavailable in this dataset.")
@@ -222,12 +223,16 @@ def _validate_plan(raw: Any, fields: set[str], numeric_fields: set[str]) -> dict
     if logical not in {"AND", "OR"}:
         raise ValueError("logical_operator must be AND or OR.")
     action = str(raw.get("action", "list")).lower()
+    action = {"search": "list", "results": "list", "records": "list"}.get(action, action)
     if action not in {"list", "count"}:
         raise ValueError("action must be list or count.")
     sort_by = raw.get("sort_by")
+    if isinstance(sort_by, str) and sort_by.strip().lower() in {"", "none", "null"}:
+        sort_by = None
     if sort_by is not None and sort_by not in fields:
         raise ValueError(f"Sort field '{sort_by}' is unavailable in this dataset.")
-    order = str(raw.get("sort_order", "ASC")).upper()
+    order = str(raw.get("sort_order") or "ASC").strip().upper()
+    order = {"ASCENDING": "ASC", "DESCENDING": "DESC", "NONE": "ASC", "NULL": "ASC"}.get(order, order)
     if order not in {"ASC", "DESC"}:
         raise ValueError("sort_order must be ASC or DESC.")
     try:

@@ -59,7 +59,8 @@ def test_transaction_rolls_back_on_database_failure(db):
         assert c.execute("select upload_status from upload_history").fetchone()[0]=="failed"
 def test_search_rules_fallback_is_filtered(db,monkeypatch):
     import services.search_service as search
-    process_upload(data(),db_path=db)
+    matching=data(); matching.loc[0,"workex"]="Yes"
+    process_upload(matching,db_path=db)
     monkeypatch.setattr(search,"_interpret_with_llm",lambda *args,**kwargs:None)
     found=search_students("Find students with work experience who are placed",db_path=db)
     assert found and all(x["status"]=="Placed" and x["workex"]=="Yes" for x in found)
