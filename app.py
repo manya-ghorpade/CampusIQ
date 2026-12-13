@@ -7,6 +7,8 @@ from services.upload_service import read_upload, validate_frame
 from agents.supervisor import run_workflow
 from config.settings import DATABASE_PATH, MAX_UPLOAD_MB
 from utils.analytics_display import analytics_status_label
+from utils.search_ui_state import run_student_search_attempt
+from utils.student_search_display import format_student_search_results
 
 st.set_page_config(page_title="Placement Intelligence",page_icon="🎓",layout="wide")
 initialize()
@@ -180,7 +182,7 @@ elif page=="Student Search":
     query=st.text_input("Describe the students you want to find",placeholder="Find students with work experience who are placed")
     if st.button("Search",type="primary"):
         try:
-            state=run_workflow("search",query=query)
+            state=run_student_search_attempt(st.session_state,run_workflow,"search",query=query)
             if state.get("workflow_status")=="completed":
                 output=state.get("agent_output",{})
                 st.session_state["search_results"]=output.get("search_results",[])
@@ -194,14 +196,19 @@ elif page=="Student Search":
         else:
             st.caption(f"{metadata.get('total',len(results))} matching student(s) · interpretation: {metadata.get('interpretation_source','legacy')}")
             if metadata.get("filters"): st.caption("Validated filters: " + json.dumps(metadata["filters"],ensure_ascii=False))
-            st.dataframe(pd.DataFrame(results).drop(columns=["payload"],errors="ignore"),use_container_width=True,hide_index=True)
+            display_results=format_student_search_results(results)
+            if display_results.empty: st.info("No students matched this search.")
+            else: st.dataframe(display_results,use_container_width=True,hide_index=True)
     with st.expander("Structured filters"):
         if not df.empty:
             fields=list(df.columns); field=st.selectbox("Field",fields); op=st.selectbox("Operator",["eq","contains","gt","gte"]); value=st.text_input("Value")
             if st.button("Apply filter"):
                 try:
-                    state=run_workflow("search",filters=[{"field":field,"op":op,"value":float(value) if op in ("gt","gte") else value}])
-                    if state.get("workflow_status")=="completed": st.dataframe(pd.DataFrame(state.get("agent_output",{}).get("search_results",[])).drop(columns=["payload"],errors="ignore"),use_container_width=True)
+                    state=run_student_search_attempt(st.session_state,run_workflow,"search",filters=[{"field":field,"op":op,"value":float(value) if op in ("gt","gte") else value}])
+                    if state.get("workflow_status")=="completed":
+                        output=state.get("agent_output",{})
+                        st.session_state["search_results"]=output.get("search_results",[])
+                        st.session_state["search_metadata"]=output.get("search_metadata",{})
                     else: st.error(state.get("error_message","Search workflow failed."))
                 except Exception as e: st.error(str(e))
 elif page=="Placement Prediction":

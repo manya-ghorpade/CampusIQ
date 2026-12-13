@@ -15,6 +15,10 @@ _META_FIELDS = {"payload"}
 _STOPWORDS = {"find", "show", "all", "the", "students", "student", "who", "with", "have", "has", "is", "are", "and", "or", "to", "based", "on", "of", "in", "from", "that", "have", "a", "an", "please", "me", "get", "list", "count", "top", "most", "least", "between", "above", "over", "greater", "than", "less", "below", "under", "at", "more", "high", "higher", "score", "scores", "marks", "mark", "percentage", "percent", "placed", "placement", "experience", "work", "salary", "specialisation", "specialization"}
 
 
+def _field_key(value: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[_-]+", " ", value.strip().lower()))
+
+
 def _json_path(field: str) -> str:
     # The path is bound as a SQL value; it is never interpolated into SQL text.
     return chr(36) + chr(46) + json.dumps(field, ensure_ascii=False)
@@ -46,7 +50,8 @@ def _schema(conn) -> tuple[set[str], set[str]]:
 
 
 def _prompt(query: str, fields: set[str], numeric_fields: set[str]) -> str:
-    schema = {"fields": sorted(fields), "numeric_fields": sorted(numeric_fields)}
+    aliases = {name: target for name, target in _field_aliases(fields).items() if name != _field_key(target)}
+    schema = {"fields": sorted(fields), "numeric_fields": sorted(numeric_fields), "supported_field_aliases": aliases}
     return (
         "Convert the user's campus student search into JSON filters only. Never write SQL or code. "
         "Return an object with filters (array of {field,op,value}), logical_operator (AND or OR), "
@@ -82,26 +87,38 @@ def _interpret_with_llm(query: str, fields: set[str], numeric_fields: set[str] |
 
 def _field_aliases(fields: set[str]) -> dict[str, str]:
     aliases: dict[str, str] = {}
-    for field in fields:
+    for field in sorted(fields):
         label = field.replace("_", " ").lower()
-        aliases[label] = field
+        aliases.setdefault(_field_key(label), field)
         if label.endswith(" p"):
             stem = label[:-2]
-            aliases[stem + " marks"] = field
-            aliases[stem + " percentage"] = field
-            aliases[stem + " percent"] = field
-        if label in {"etest p", "employability test score"}:
-            for alias in ("employability score", "employability test score", "employability scores"):
-                aliases[alias] = field
-    for field in fields:
+            for alias in (stem + " marks", stem + " percentage", stem + " percent"):
+                aliases.setdefault(_field_key(alias), field)
+    if "etest_p" in fields:
+        for alias in ("employability score", "employability scores", "employability test score", "employment test score", "e-test score", "employability test"):
+            aliases[_field_key(alias)] = "etest_p"
+    if "degree_p" in fields:
+        for alias in ("degree marks", "degree percentage", "degree percent", "degree score"):
+            aliases[_field_key(alias)] = "degree_p"
+    for field in sorted(fields):
         if field.lower() in {"status", "placement_status"}:
-            aliases["placement status"] = field
-        if field.lower() in {"workex", "work_experience", "work experience"}:
-            aliases["work experience"] = field
+            aliases.setdefault("placement status", "placement_status" if "placement_status" in fields else field)
         if field.lower() in {"specialisation", "specialization"}:
-            aliases["specialisation"] = field
-            aliases["specialization"] = field
+            aliases.setdefault("specialisation", field)
+            aliases.setdefault("specialization", field)
+    if "workex" in fields:
+        aliases["work experience"] = "workex"
+    elif "work_experience" in fields:
+        aliases["work experience"] = "work_experience"
     return aliases
+
+
+def _resolve_field(field: Any, fields: set[str]) -> str | None:
+    if not isinstance(field, str):
+        return None
+    if field in fields:
+        return field
+    return _field_aliases(fields).get(_field_key(field))
 
 
 def _rules_interpret(query: str, fields: set[str], numeric_fields: set[str]) -> dict[str, Any]:
@@ -191,12 +208,13 @@ def _validate_plan(raw: Any, fields: set[str], numeric_fields: set[str]) -> dict
     for item in filters:
         if not isinstance(item, dict):
             raise ValueError("Each search filter must be an object.")
-        field = item.get("field")
+        requested_field = item.get("field")
+        field = _resolve_field(requested_field, fields)
         op = item.get("op", item.get("operator"))
         op = {"=": "eq", "==": "eq", ">": "gt", ">=": "gte", "<": "lt", "<=": "lte"}.get(op, op)
         value = item.get("value")
-        if not isinstance(field, str) or field not in fields:
-            raise ValueError(f"Field '{field}' is unavailable in this dataset.")
+        if field is None:
+            raise ValueError(f"Field '{requested_field}' is unavailable in this dataset.")
         if op not in SEARCH_OPERATORS:
             raise ValueError(f"Unsupported search operator: {op}")
         if value is None or isinstance(value, (dict, list)) and op != "between":
@@ -226,11 +244,12 @@ def _validate_plan(raw: Any, fields: set[str], numeric_fields: set[str]) -> dict
     action = {"search": "list", "results": "list", "records": "list"}.get(action, action)
     if action not in {"list", "count"}:
         raise ValueError("action must be list or count.")
-    sort_by = raw.get("sort_by")
-    if isinstance(sort_by, str) and sort_by.strip().lower() in {"", "none", "null"}:
-        sort_by = None
-    if sort_by is not None and sort_by not in fields:
-        raise ValueError(f"Sort field '{sort_by}' is unavailable in this dataset.")
+    requested_sort = raw.get("sort_by")
+    if isinstance(requested_sort, str) and requested_sort.strip().lower() in {"", "none", "null"}:
+        requested_sort = None
+    sort_by = _resolve_field(requested_sort, fields) if requested_sort is not None else None
+    if requested_sort is not None and sort_by is None:
+        raise ValueError(f"Sort field '{requested_sort}' is unavailable in this dataset.")
     order = str(raw.get("sort_order") or "ASC").strip().upper()
     order = {"ASCENDING": "ASC", "DESCENDING": "DESC", "NONE": "ASC", "NULL": "ASC"}.get(order, order)
     if order not in {"ASC", "DESC"}:
@@ -249,14 +268,38 @@ def _interpret_search(query: str, fields: set[str], numeric_fields: set[str]) ->
         raw = _interpret_with_llm(query, fields, numeric_fields)
         if raw is not None:
             # Preserve the legacy structured-filter mock interface.
-            return _validate_plan(raw, fields, numeric_fields), "llm"
+            return _apply_query_intent(_validate_plan(raw, fields, numeric_fields), query, fields, numeric_fields), "llm"
     except ValueError as exc:
         # Invalid names/operators must never be executed or silently widened.
         if "unavailable" in str(exc).lower() or "unsupported" in str(exc).lower():
             raise
     except Exception:
         pass
-    return _validate_plan(_rules_interpret(query, fields, numeric_fields), fields, numeric_fields), "deterministic_fallback"
+    return _apply_query_intent(_validate_plan(_rules_interpret(query, fields, numeric_fields), fields, numeric_fields), query, fields, numeric_fields), "deterministic_fallback"
+
+
+def _apply_query_intent(plan: dict[str, Any], query: str, fields: set[str], numeric_fields: set[str]) -> dict[str, Any]:
+    """Enforce explicit top-N semantics after all model fields have been validated."""
+    top = re.search(r"\btop\s+(\d+)\b", query, re.I)
+    if top and re.search(r"employability|employment\s+test", query, re.I):
+        target = _resolve_field("employability score", fields)
+        if target is None or target not in numeric_fields:
+            raise ValueError("An available numeric employability score field is required for this top-N search.")
+        plan = dict(plan)
+        plan["sort_by"] = target
+        plan["sort_order"] = "DESC"
+        plan["action"] = "list"
+        plan["limit"] = min(1000, int(top.group(1)))
+        explicit_filter = re.search(
+            r"\b(?:not placed|unplaced|placed|with work experience|without work experience|above|over|greater than|more than|at least|below|under|less than|at most|between)\b|(?:>=|<=|>|<)|\bfrom\s+\w+",
+            query,
+            re.I,
+        )
+        if not explicit_filter:
+            # Some models fabricate a trivial score > 0 condition for a ranking
+            # request. A pure top-N request means rank the whole active cohort.
+            plan["filters"] = []
+    return plan
 
 
 def _expression(field: str) -> tuple[str, list[Any]]:
@@ -332,7 +375,20 @@ def _run_query(conn, plan: dict[str, Any], fields: set[str], query: str = "") ->
             source = {}
             item.pop("payload", None)
         # Source upload fields take precedence, preserving fields such as status/workex.
-        results.append({**item, **source})
+        result = {**item, **source}
+        work_value = source.get("workex")
+        if work_value is None:
+            work_value = source.get("work_experience", item.get("work_experience"))
+        if work_value is not None:
+            result["work_experience"] = work_value
+        name_value = next((source.get(key) for key in ("student_name", "name", "student name") if source.get(key) not in (None, "")), item.get("student_name"))
+        if name_value in (None, ""):
+            # The source cohort may not contain names; do not expose a null-only
+            # display field or manufacture a value from the identifier.
+            result.pop("student_name", None)
+        else:
+            result["student_name"] = name_value
+        results.append(result)
     return total, results
 
 

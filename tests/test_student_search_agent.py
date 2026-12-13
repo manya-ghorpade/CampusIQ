@@ -8,6 +8,8 @@ from agents.student_search_agent import StudentSearchAgent
 from database.db import connect
 from services.search_service import _schema, _validate_plan, search_students
 from services.upload_service import process_upload
+from utils.search_ui_state import run_student_search_attempt
+from utils.student_search_display import format_student_search_results
 
 
 def sample_students():
@@ -78,6 +80,43 @@ def test_llm_plan_is_validated_then_executed_against_sqlite(search_db, monkeypat
     assert result["interpretation_source"] == "llm"
     assert result["total"] == 3
     assert [r["degree_p"] for r in result["results"]] == [91, 83, 78]
+
+
+def test_top_10_employability_alias_maps_to_etest_p_descending(search_db, monkeypatch):
+    # Simulate the exact alias which triggered the live failure. It must resolve
+    # to a schema-backed field before sort SQL can be constructed.
+    raw = {"filters": [{"field": "employability_scores", "op": "gt", "value": 0}], "logical_operator": "AND", "action": "list", "sort_by": "employability_score", "sort_order": "ASC", "limit": 500}
+    monkeypatch.setattr("services.search_service._interpret_with_llm", lambda *args, **kwargs: raw)
+    result = StudentSearchAgent().search("Show the top 10 students based on employability score", db_path=search_db)
+    assert result["sort_by"] == "etest_p"
+    assert result["sort_order"] == "DESC"
+    assert result["limit"] == 10
+    assert result["filters"] == []  # Drop a fabricated >0 constraint for pure ranking.
+    assert result["total"] == 8
+    scores = [row["etest_p"] for row in result["results"]]
+    assert scores == sorted(scores, reverse=True)
+    assert len(scores) == 8  # The fixture contains eight students; the query limit remains ten.
+
+
+def test_llm_employability_and_degree_aliases_resolve_for_filters(search_db, monkeypatch):
+    raw = {"filters": [{"field": "employability_score", "operator": ">", "value": 70}, {"field": "degree_percentage", "operator": ">", "value": 75}], "logical_operator": "AND", "action": "list", "sort_by": "degree marks", "sort_order": "DESC", "limit": 50}
+    monkeypatch.setattr("services.search_service._interpret_with_llm", lambda *args, **kwargs: raw)
+    result = StudentSearchAgent().search("degree percentage above 75 and employability score above 70", db_path=search_db)
+    assert [f["field"] for f in result["filters"]] == ["etest_p", "degree_p"]
+    assert result["sort_by"] == "degree_p"
+    assert all(row["degree_p"] > 75 and row["etest_p"] > 70 for row in result["results"])
+
+
+def test_unknown_llm_sort_and_filter_fields_are_rejected(search_db, monkeypatch):
+    raw = {"filters": [], "logical_operator": "AND", "action": "list", "sort_by": "student_age", "sort_order": "DESC", "limit": 10}
+    monkeypatch.setattr("services.search_service._interpret_with_llm", lambda *args, **kwargs: raw)
+    with pytest.raises(ValueError, match="Sort field.*unavailable"):
+        StudentSearchAgent().search("top 10 by age", db_path=search_db)
+
+    raw["sort_by"] = None
+    raw["filters"] = [{"field": "student_age", "op": "gt", "value": 20}]
+    with pytest.raises(ValueError, match="Field.*unavailable"):
+        StudentSearchAgent().search("students older than 20", db_path=search_db)
 
 
 @pytest.mark.parametrize(("query", "field", "expected"), [
@@ -163,6 +202,75 @@ def test_search_service_legacy_list_and_agent_metadata_shapes(search_db, monkeyp
     assert isinstance(legacy, list)
     assert detailed["total"] == len(legacy)
     assert detailed["action"] == "list"
+
+
+def test_workex_is_mapped_to_work_experience_for_yes_and_no(search_db, monkeypatch):
+    use_rules(monkeypatch)
+    all_results = search_students(db_path=search_db)
+    assert {row["work_experience"] for row in all_results} == {"Yes", "No"}
+
+    yes_results = search_students("Show students with work experience", db_path=search_db)
+    no_results = search_students(filters=[{"field": "workex", "op": "eq", "value": "No"}], db_path=search_db)
+    assert yes_results and all(row["work_experience"] == "Yes" for row in yes_results)
+    assert no_results and all(row["work_experience"] == "No" for row in no_results)
+
+
+def test_missing_source_student_name_is_omitted_and_student_id_is_displayed(search_db):
+    result = search_students(db_path=search_db)
+    assert result and all("student_name" not in row for row in result)
+    display = format_student_search_results(result)
+    assert "Student ID" in display.columns
+    assert "Student Name" not in display.columns
+    assert display["Student ID"].tolist() == [row["student_id"] for row in result]
+
+
+def test_existing_source_student_name_is_preserved(tmp_path):
+    data = sample_students()
+    data["student_name"] = [f"Student {i}" for i in range(1, len(data) + 1)]
+    db_path = tmp_path / "named.db"
+    assert process_upload(data, "named.csv", db_path=db_path, trigger_analytics=False)["ok"]
+    result = search_students(db_path=db_path)
+    assert all(row.get("student_name") for row in result)
+    display = format_student_search_results(result)
+    assert "Student Name" in display.columns
+    assert display["Student Name"].iloc[0] == "Student 1"
+
+
+def test_natural_and_structured_results_share_readable_formatting(search_db, monkeypatch):
+    use_rules(monkeypatch)
+    natural = StudentSearchAgent().search("Show students with work experience", db_path=search_db)
+    natural_table = format_student_search_results(natural["results"])
+    assert set(natural_table["Work Experience"]) == {"Yes"}
+    assert "Student ID" in natural_table.columns
+    assert "Degree Percentage" in natural_table.columns
+    assert "Employability Score" in natural_table.columns
+    assert "Placement Status" in natural_table.columns
+    assert "Salary" in natural_table.columns
+    assert "updated_at" not in natural_table.columns
+
+    structured = StudentSearchAgent().search(filters=[{"field": "workex", "op": "eq", "value": "No"}], db_path=search_db)
+    structured_table = format_student_search_results(structured["results"])
+    assert set(structured_table["Work Experience"]) == {"No"}
+    assert structured_table["Student ID"].tolist() == [row["student_id"] for row in structured["results"]]
+
+
+def test_new_search_clears_previous_results_and_filters_before_failure():
+    session_state = {"search_results": [{"student_id": "old"}], "search_metadata": {"total": 1, "filters": [{"field": "status"}]}}
+
+    def failed_search(*args, **kwargs):
+        return {"workflow_status": "failed", "error_message": "unsupported query"}
+
+    response = run_student_search_attempt(session_state, failed_search, "search", query="new query")
+    assert response["workflow_status"] == "failed"
+    assert "search_results" not in session_state
+    assert "search_metadata" not in session_state
+
+    session_state.update({"search_results": [{"student_id": "stale"}], "search_metadata": {"total": 1}})
+    def raised_search(*args, **kwargs):
+        raise RuntimeError("database failure")
+    with pytest.raises(RuntimeError):
+        run_student_search_attempt(session_state, raised_search, "search", query="another query")
+    assert "search_results" not in session_state and "search_metadata" not in session_state
 
 
 def test_ollama_timeout_uses_deterministic_schema_aware_fallback(search_db, monkeypatch):
