@@ -125,6 +125,7 @@ def autonomous_analytics_node(state: WorkflowState) -> dict[str, Any]:
                 **values,
             )
         output["analytics_report"] = report
+        analytics_status = report.get("status") if isinstance(report, dict) else None
         report_id = report.get("report_id") if isinstance(report, dict) else None
         if report_id is None and report:
             upload_id = output.get("upload", {}).get("upload_id")
@@ -139,7 +140,7 @@ def autonomous_analytics_node(state: WorkflowState) -> dict[str, Any]:
             "agent_name": "autonomous_analytics_agent",
             "agent_output": output,
             "analytics_report_id": report_id,
-            "workflow_status": "completed",
+            "workflow_status": "failed" if analytics_status == "failed" else "completed_with_warnings" if analytics_status == "completed_with_warnings" else "completed",
             "execution_history": history,
         }
     except Exception as exc:
@@ -166,9 +167,15 @@ def student_search_node(state: WorkflowState) -> dict[str, Any]:
         query = state.get("user_request", "")
         filters = state.get("student_filters")
         result = StudentSearchAgent().search(query=query, filters=filters, **values)
+        if isinstance(result, dict) and isinstance(result.get("results"), list):
+            search_results = result["results"]
+            search_metadata = {key: value for key, value in result.items() if key != "results"}
+        else:  # Keep compatibility with older/custom search agents returning a list.
+            search_results = result
+            search_metadata = {}
         return {
             "agent_name": "student_search_agent",
-            "agent_output": {**state.get("agent_output", {}), "search_results": result},
+            "agent_output": {**state.get("agent_output", {}), "search_results": search_results, "search_metadata": search_metadata},
             "workflow_status": "completed",
             "execution_history": _event(state, "student_search_node", "completed"),
         }

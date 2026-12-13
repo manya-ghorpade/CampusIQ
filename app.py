@@ -6,6 +6,7 @@ from database.db import initialize, connect, frame
 from services.upload_service import read_upload, validate_frame
 from agents.supervisor import run_workflow
 from config.settings import DATABASE_PATH, MAX_UPLOAD_MB
+from utils.analytics_display import analytics_status_label
 
 st.set_page_config(page_title="Placement Intelligence",page_icon="🎓",layout="wide")
 initialize()
@@ -20,39 +21,100 @@ def snapshots():
 def uploads():
     with connect() as c: return pd.read_sql_query("SELECT * FROM upload_history ORDER BY uploaded_at DESC LIMIT 30",c)
 
-def show_analytics_facts(facts):
+def _flatten_result(value,prefix=""):
+    rows=[]
+    if isinstance(value,dict):
+        for key,item in value.items(): rows.extend(_flatten_result(item,f"{prefix} / {key}" if prefix else str(key)))
+    elif isinstance(value,list):
+        if value and all(isinstance(item,dict) for item in value):
+            for index,item in enumerate(value): rows.extend(_flatten_result(item,f"{prefix} [{index+1}]"))
+        else:
+            rows.append((prefix,"; ".join(map(str,value))))
+    else:
+        rows.append((prefix,str(value)))
+    return rows
+
+def show_analytics_facts(facts,analyses=None):
     placement=facts.get("placement",{}); salary=facts.get("salary",{})
+    analyses=analyses or []
+    if salary.get("mean") is None:
+        salary_result=next((x.get("calculated_values",{}) for x in analyses if x.get("tool")=="analyse_salary" and x.get("execution_status")=="completed"),{})
+        salary={"mean":salary_result.get("mean")}
     a,b,c,d=st.columns(4)
     a.metric("Students in analysis",facts.get("row_count",0))
     b.metric("Placed",placement.get("placed","—"))
-    c.metric("Placement rate",f"{placement['rate_percent']:.1f}%" if "rate_percent" in placement else "—")
+    c.metric("Placement rate",f"{placement['rate_percent']:.1f}%" if placement.get("rate_percent") is not None else "—")
     d.metric("Mean recorded salary",f"{salary['mean']:,.0f}" if salary.get("mean") is not None else "—")
-    if facts.get("by_specialisation"):
-        st.markdown("**Placement by specialisation**")
-        st.dataframe(pd.DataFrame(facts["by_specialisation"]),use_container_width=True,hide_index=True)
-    if facts.get("work_experience"):
-        st.markdown("**Placement by work experience**")
-        st.dataframe(pd.DataFrame([{"Work experience":k,**v} for k,v in facts["work_experience"].items()]),use_container_width=True,hide_index=True)
     if facts.get("previous_snapshot"):
         st.caption(f"Previous snapshot: {facts['previous_snapshot']['total_students']} students · {facts['previous_snapshot']['placement_rate']:.1f}% placed · change {facts.get('placement_change_pp',0):+.1f} percentage points")
 
 def show_report(report):
-    st.caption(f"Trigger: {report.get('trigger','')} · {report.get('planner_note','')}")
+    llm=report.get("llm",{})
+    status_label=analytics_status_label(report)
+    if report.get("status") in {"failed","error"}: st.error(status_label)
+    elif report.get("status")=="completed_with_warnings": st.warning(status_label)
+    else: st.success(status_label)
+    st.caption(f"Trigger: {report.get('trigger','')}")
+    if llm:
+        planning="Ollama planning" if llm.get("planning_used") else "deterministic planning fallback"
+        review="Ollama review" if llm.get("review_used") else "deterministic or unavailable review"
+        st.caption(f"Configured model: {llm.get('configured_model','unknown')} · {planning} · {review}")
+        for reason in llm.get("fallback_reasons",[]): st.caption(reason)
+    if report.get("executive_summary"): st.write(report["executive_summary"])
     st.subheader("Calculated results")
-    show_analytics_facts(report.get("calculated_facts",{}))
-    for heading,key in (("Key findings","findings"),("Investigations performed","investigations"),("Recommendations","recommendations"),("Data limitations","limitations")):
-        values=report.get(key,[])
-        st.subheader(heading)
-        if key=="investigations" and values:
-            for item in values:
-                with st.expander(item.get("tool","Investigation").replace("_"," ").title()):
-                    result=item.get("result")
-                    if isinstance(result,dict): st.dataframe(pd.DataFrame([{"Measure":k,"Result":str(v)} for k,v in result.items()]),hide_index=True,use_container_width=True)
-                    elif isinstance(result,list): st.dataframe(pd.DataFrame(result),hide_index=True,use_container_width=True)
-                    else: st.write(result if result is not None else "No matching field was available.")
-        elif values:
-            for value in values: st.markdown(f"- {value}")
-        else: st.caption("None recorded.")
+    analyses=report.get("executed_analyses",report.get("investigations",[]))
+    show_analytics_facts(report.get("calculated_facts",{}),analyses)
+    plan=report.get("analysis_plan",[])
+    st.subheader("Planned analyses")
+    if plan:
+        if isinstance(plan[0],dict):
+            st.dataframe(pd.DataFrame([{k:item.get(k) for k in ("tool","question","reason","priority","selected_by","round")} for item in plan]),use_container_width=True,hide_index=True)
+        else:
+            for item in plan: st.markdown(f"- {item}")
+    else: st.caption("No additional analyses were selected.")
+    st.subheader("Executed analyses")
+    if analyses:
+        for item in analyses:
+            label=item.get("tool","Analysis").replace("_"," ").title()
+            with st.expander(f"{label} · {item.get('execution_status','completed').replace('_',' ').title()} · n={item.get('sample_size',0)}"):
+                st.write(item.get("question",""))
+                if item.get("reason"): st.caption(f"Selection reason: {item['reason']} · selected by {item.get('selected_by','unknown')} · round {item.get('round',0)}")
+                values=item.get("calculated_values",item.get("result"))
+                if isinstance(values,(dict,list)):
+                    rows=_flatten_result(values)
+                    if rows: st.dataframe(pd.DataFrame(rows,columns=["Measure","Calculated value"]),use_container_width=True,hide_index=True)
+                elif values is not None: st.write(values)
+                else: st.caption("No calculated values were returned.")
+                if item.get("group_sizes"): st.caption("Group sizes: " + ", ".join(f"{k}: {v}" for k,v in item["group_sizes"].items()))
+                for limit in item.get("limitations",[]): st.caption(f"Limitation: {limit}")
+    else: st.caption("No analyses were executed.")
+    followups=report.get("follow_up_investigations",[x for x in analyses if x.get("round",0)>0])
+    st.subheader("Follow-up investigations")
+    if followups:
+        for item in followups: st.markdown(f"- **{item.get('tool','Investigation').replace('_',' ').title()}** — {item.get('reason','No reason recorded.')}")
+    else: st.caption("No follow-up investigations were selected.")
+    reviews=report.get("review_history",[])
+    if reviews:
+        st.subheader("Result review")
+        for review in reviews:
+            st.markdown(f"- **Round {review.get('round',0)} · {review.get('review_status','reviewed').replace('_',' ').title()}** — {review.get('reason','')}")
+            if review.get("unanswered_questions"): st.caption("Open questions: " + "; ".join(review["unanswered_questions"]))
+    st.subheader("Key findings")
+    findings=report.get("findings",[])
+    for finding in findings:
+        if isinstance(finding,dict):
+            st.markdown(f"- **{finding.get('finding','Finding')}** {finding.get('evidence','')}")
+            st.caption(f"Interpretation: {finding.get('interpretation','')} · Limitation: {finding.get('limitation','')}")
+        else: st.markdown(f"- {finding}")
+    if not findings: st.caption("No findings could be generated from the available calculations.")
+    st.subheader("Recommendations")
+    for item in report.get("recommendations",[]):
+        if isinstance(item,dict): st.markdown(f"- {item.get('recommendation','')}  \n  Evidence: {item.get('evidence','')}")
+        else: st.markdown(f"- {item}")
+    if not report.get("recommendations"): st.caption("No targeted recommendations were supported by the completed analyses.")
+    st.subheader("Data limitations")
+    for item in report.get("limitations",[]): st.markdown(f"- {item}")
+    if report.get("execution_summary"): st.caption(f"Execution: {report['execution_summary'].get('completed',0)} completed · {report['execution_summary'].get('failed',0)} failed · {report['execution_summary'].get('follow_up_rounds',0)} review round(s)")
 
 if page=="Overview":
     st.title("Placement overview")
@@ -88,10 +150,9 @@ elif page=="Data Upload":
                     result=workflow.get("agent_output",{}).get("upload",{})
                     if result.get("ok"):
                         st.success(f"Import complete · {result['inserted']} inserted · {result['updated']} updated.")
-                        if workflow.get("workflow_status")=="partial_failure":
+                        if workflow.get("workflow_status") in {"partial_failure","failed"}:
                             st.error("The upload was saved, but automatic analytics failed.")
                             st.caption(workflow.get("analytics_error") or workflow.get("agent_output",{}).get("analytics_error",""))
-                        else: st.info("Automatic analytics completed.")
                         report=workflow.get("agent_output",{}).get("analytics_report")
                         if report: show_report(report)
                     else:
@@ -111,7 +172,7 @@ elif page=="Autonomous Analytics":
         st.error("Analytics could not be completed: " + st.session_state["manual_analytics_error"])
     if report:
         show_report(report)
-        st.info("Facts are calculated from stored records. LLM planning is optional; if Ollama is offline, deterministic schema-aware analyses remain available.")
+        st.caption("The status above identifies whether Ollama planning and review ran or deterministic fallback handled either step.")
     else: st.info("An automatic report will appear after the first successful upload.")
 elif page=="Student Search":
     st.title("Student search")
@@ -120,11 +181,20 @@ elif page=="Student Search":
     if st.button("Search",type="primary"):
         try:
             state=run_workflow("search",query=query)
-            if state.get("workflow_status")=="completed": st.session_state["search_results"]=state.get("agent_output",{}).get("search_results",[])
+            if state.get("workflow_status")=="completed":
+                output=state.get("agent_output",{})
+                st.session_state["search_results"]=output.get("search_results",[])
+                st.session_state["search_metadata"]=output.get("search_metadata",{})
             else: st.error(state.get("error_message","Search workflow failed."))
         except Exception as e: st.error(str(e))
     results=st.session_state.get("search_results")
-    if results is not None: st.dataframe(pd.DataFrame(results).drop(columns=["payload"],errors="ignore"),use_container_width=True,hide_index=True)
+    metadata=st.session_state.get("search_metadata",{})
+    if results is not None:
+        if metadata.get("action")=="count": st.metric("Matching students",metadata.get("total",0))
+        else:
+            st.caption(f"{metadata.get('total',len(results))} matching student(s) · interpretation: {metadata.get('interpretation_source','legacy')}")
+            if metadata.get("filters"): st.caption("Validated filters: " + json.dumps(metadata["filters"],ensure_ascii=False))
+            st.dataframe(pd.DataFrame(results).drop(columns=["payload"],errors="ignore"),use_container_width=True,hide_index=True)
     with st.expander("Structured filters"):
         if not df.empty:
             fields=list(df.columns); field=st.selectbox("Field",fields); op=st.selectbox("Operator",["eq","contains","gt","gte"]); value=st.text_input("Value")
