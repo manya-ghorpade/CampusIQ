@@ -83,6 +83,10 @@ Start the application, upload a dataset containing a placement target and suppor
 
 Use **Data Upload** to inspect a file preview and validation errors before import. Incremental updates insert and revise matched IDs. Full snapshot marks rows absent from the supplied cohort as inactive while retaining their database and change history; only rows in the new file count as the current cohort. No student record is deleted. Successful imports create a snapshot and then route to analytics through the LangGraph supervisor. If analytics fails after the import commits, the UI reports that separately from upload status. **Student Search** uses the configured Ollama model (default `llama3.2`) to map natural-language requests into validated filters when available, then uses the constrained local rule parser if Ollama is offline. Other pages show current, historical, model, and report data.
 
+In incremental uploads, a column omitted from the file preserves its existing value for matched students. A blank cell in a supplied optional column explicitly clears that value to `NULL`. Student IDs and placement status are required and cannot be blank. Percentage fields ending in `_p` must be numeric and between 0 and 100; supported salary columns must be numeric but have no imposed upper limit.
+
+Upload history retains each validated attempt, including failures and their reasons. Student field changes and archive/reactivation events are recorded against the upload. Student changes and the aggregate snapshot commit together; only successful imports receive a snapshot. Analytics status is tracked separately because analytics runs after the import commits.
+
 ### Synthetic update utility
 
 ```powershell

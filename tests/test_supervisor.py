@@ -150,3 +150,7 @@ def test_analytics_failure_is_separate_from_committed_upload(tmp_path, monkeypat
         assert conn.execute("SELECT upload_status FROM upload_history").fetchone()[0] == "success"
         assert conn.execute("SELECT count(*) FROM daily_analytics").fetchone()[0] == 1
         assert conn.execute("SELECT count(*) FROM analytics_reports").fetchone()[0] == 0
+        import json
+        summary = json.loads(conn.execute("SELECT summary FROM upload_history").fetchone()[0])
+        assert summary["analytics_status"] == "failed"
+        assert summary["analytics_error"] == "report store unavailable"

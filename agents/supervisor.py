@@ -126,6 +126,12 @@ def autonomous_analytics_node(state: WorkflowState) -> dict[str, Any]:
             )
         output["analytics_report"] = report
         analytics_status = report.get("status") if isinstance(report, dict) else None
+        if task in ("upload", "data_processing"):
+            upload_id=output.get("upload",{}).get("upload_id")
+            if upload_id is not None:
+                from services.upload_service import record_analytics_outcome
+                analytics_error=("Analytics report execution failed after the import committed." if analytics_status in {"failed","error"} else None)
+                record_analytics_outcome(upload_id,analytics_status or "completed",analytics_error,state.get("agent_input",{}).get("db_path"))
         report_id = report.get("report_id") if isinstance(report, dict) else None
         if report_id is None and report:
             upload_id = output.get("upload", {}).get("upload_id")
@@ -149,6 +155,14 @@ def autonomous_analytics_node(state: WorkflowState) -> dict[str, Any]:
         # the upload itself as failed.
         output["analytics_status"] = "failed"
         output["analytics_error"] = str(exc)
+        if task in ("upload", "data_processing"):
+            upload_id=output.get("upload",{}).get("upload_id")
+            if upload_id is not None:
+                try:
+                    from services.upload_service import record_analytics_outcome
+                    record_analytics_outcome(upload_id,"failed",str(exc),state.get("agent_input",{}).get("db_path"))
+                except Exception:
+                    pass
         return {
             "agent_name": "autonomous_analytics_agent",
             "agent_output": output,
