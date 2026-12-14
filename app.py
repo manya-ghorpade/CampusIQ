@@ -5,7 +5,8 @@ import streamlit as st
 from database.db import initialize, connect, frame
 from services.upload_service import read_upload, validate_frame
 from agents.supervisor import run_workflow
-from config.settings import DATABASE_PATH, MAX_UPLOAD_MB
+from config.settings import DATABASE_PATH, MAX_UPLOAD_MB, PLACEMENT_MODEL_PATH
+from ml.train_model import load_feature_metadata
 from utils.analytics_display import analytics_status_label
 from utils.search_ui_state import run_student_search_attempt
 from utils.student_search_display import format_student_search_results
@@ -221,43 +222,70 @@ elif page=="Placement Prediction":
         except Exception as e: st.error(f"Training unavailable: {e}")
     m=st.session_state.get("model_metrics")
     if m:
-        st.caption(f"Holdout evaluation · {m['test_size']} test records · majority-class baseline {m['baseline_accuracy']:.1%}")
+        st.caption(f"Holdout evaluation · {m['test_size']} test records · test-set majority-class baseline {m['baseline_accuracy']:.1%}")
         metric_cols=st.columns(5)
         for col,label,key in zip(metric_cols,["Accuracy","Balanced accuracy","Macro precision","Macro recall","Macro F1"],["accuracy","balanced_accuracy","precision_macro","recall_macro","f1_macro"]):
             col.metric(label,f"{m[key]:.1%}")
-        with st.expander("Training class distribution"):
-            st.dataframe(pd.DataFrame([{"Outcome":label,"Records":count} for label,count in m["class_distribution"].items()]),hide_index=True,use_container_width=True)
+        with st.expander("Eligible dataset class distribution"):
+            distribution=m.get("eligible_class_distribution",m.get("class_distribution",{}))
+            st.dataframe(pd.DataFrame([{"Outcome":label,"Records":count} for label,count in distribution.items()]),hide_index=True,use_container_width=True)
+            if m.get("training_class_distribution") or m.get("test_class_distribution"):
+                st.caption("Training and holdout partitions")
+                st.dataframe(pd.DataFrame([
+                    {"Outcome":label,"Training records":m.get("training_class_distribution",{}).get(label,0),"Test records":m.get("test_class_distribution",{}).get(label,0)}
+                    for label in m.get("labels",[])
+                ]),hide_index=True,use_container_width=True)
+        if m.get("per_class_metrics"):
+            st.subheader("Per-class holdout metrics")
+            st.dataframe(pd.DataFrame([
+                {"Outcome":label,"Precision":values["precision"],"Recall":values["recall"],"F1":values["f1"],"Test support":values["support"]}
+                for label,values in m["per_class_metrics"].items()
+            ]),hide_index=True,use_container_width=True)
         st.subheader("Confusion matrix")
         matrix=pd.DataFrame(m["confusion_matrix"],index=m["labels"],columns=m["labels"]); matrix.index.name="Actual outcome"; matrix.columns.name="Predicted outcome"
         st.dataframe(matrix,use_container_width=True)
         st.caption("Rows are actual outcomes; columns are model predictions.")
-        st.subheader("Feature importance")
-        importance=pd.DataFrame([{"Feature":k.replace("num__","").replace("cat__","").replace("_"," "),"Importance":v} for k,v in m.get("feature_importance",{}).items()]).sort_values("Importance")
-        if not importance.empty: st.plotly_chart(px.bar(importance,x="Importance",y="Feature",orientation="h",title="Relative contribution used by the fitted forest",color_discrete_sequence=["#315A82"]),use_container_width=True)
-        st.caption("Importance describes how the model used each input; it does not show that a feature causes placement. Holdout scores are estimates and may vary with another split.")
-    if not df.empty:
-        model_path="data/models/placement_model.joblib"
+        st.subheader("Exploratory impurity-based feature importance")
+        importance=pd.DataFrame([{"Feature":k.replace("num__","").replace("cat__",""),"Importance":v} for k,v in m.get("feature_importance",{}).items()]).sort_values("Importance")
+        if not importance.empty: st.plotly_chart(px.bar(importance,x="Importance",y="Feature",orientation="h",title="Exploratory Random Forest impurity importance",color_discrete_sequence=["#315A82"]),use_container_width=True)
+        if m.get("feature_importance_error"):
+            st.warning(m["feature_importance_error"])
+        st.caption(m.get("feature_importance_note","Importance is exploratory and does not establish causation."))
+        st.caption("Holdout metrics are estimates from records kept separate during evaluation. The deployment model is fitted afterward on all eligible records; its training fit is not test performance.")
+    model_path=PLACEMENT_MODEL_PATH
+    if model_path.exists() and not df.empty:
         try:
-            import os
-            if os.path.exists(model_path):
-                import joblib; features=joblib.load(model_path)["features"]
-                with st.form("predict"):
-                    vals={}
-                    for col in features:
-                        if pd.api.types.is_numeric_dtype(df[col]): vals[col]=st.number_input(col,value=float(pd.to_numeric(df[col],errors="coerce").median()))
-                        else: vals[col]=st.selectbox(col,sorted(df[col].dropna().astype(str).unique()))
-                    go=st.form_submit_button("Estimate placement outcome")
-                if go:
-                    state=run_workflow("prediction",action="predict",features=vals)
-                    if state.get("workflow_status")!="completed":
-                        st.error(state.get("error_message","Prediction workflow failed.")); st.stop()
-                    result=state.get("agent_output",{}).get("prediction_result",{})
-                    st.success(f"Estimated outcome: {result['prediction']}")
-                    if result.get("probabilities"):
-                        prob_cols=st.columns(len(result["probabilities"]))
-                        for col,(outcome,probability) in zip(prob_cols,result["probabilities"].items()): col.metric(f"Estimated {outcome.lower()} probability",f"{probability:.1%}")
-                    st.caption(result["note"])
+            features,metadata=load_feature_metadata(model_path)
+            with st.form("predict"):
+                vals={}
+                for name in features:
+                    spec=metadata.get(name,{})
+                    if spec.get("type")=="number":
+                        default=float(spec.get("default",0.0))
+                        options={"min_value":0.0,"max_value":100.0,"step":0.1} if name.strip().lower().endswith("_p") else {"step":0.1}
+                        vals[name]=st.number_input(name,value=min(100.0,max(0.0,default)) if name.strip().lower().endswith("_p") else default,**options)
+                    else:
+                        categories=spec.get("categories",[])
+                        if categories:
+                            vals[name]=st.selectbox(name,categories,index=categories.index(spec["default"]) if spec.get("default") in categories else 0)
+                        else:
+                            vals[name]=st.text_input(name)
+                go=st.form_submit_button("Estimate placement outcome")
+            if go:
+                state=run_workflow("prediction",action="predict",features=vals)
+                if state.get("workflow_status")!="completed":
+                    st.error(state.get("error_message","Prediction workflow failed.")); st.stop()
+                result=state.get("agent_output",{}).get("prediction_result",{})
+                st.success(f"Estimated outcome: {result['prediction']}")
+                for warning in result.get("warnings",[]): st.warning(warning)
+                if result.get("model_scores"):
+                    score_cols=st.columns(len(result["model_scores"]))
+                    for col,(outcome,score) in zip(score_cols,result["model_scores"].items()): col.metric(f"Model score · {outcome}",f"{score:.1%}")
+                    st.caption("Scores are uncalibrated Random Forest outputs, not actual placement chances.")
+                st.caption(result["note"])
         except Exception as e: st.warning(f"Prediction form unavailable: {e}")
+    elif not model_path.exists():
+        st.info("Train a model to enable placement estimates.")
 elif page=="Historical Analytics":
     st.title("Historical analytics")
     s=snapshots()

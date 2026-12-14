@@ -77,7 +77,7 @@ The analytics workflow uses Ollama only to choose optional analyses from a stric
 
 ### Train and use the model
 
-Start the application, upload a dataset containing a placement target and supported pre-placement features, then open **Placement Prediction** and choose **Train / evaluate Random Forest**. The pipeline and metrics are stored in `data/models/placement_model.joblib`. Salary is never used as a placement feature because it is a post-outcome field. Predictions are estimates, not guarantees.
+Start the application, upload a dataset containing a placement target and supported pre-placement features, then open **Placement Prediction** and choose **Train / evaluate Random Forest**. Holdout evaluation is completed before a separate deployment pipeline is fitted on all eligible records and saved to `data/models/placement_model.joblib` (or `PLACEMENT_MODEL_PATH`). Salary is never used as a placement feature because it is a post-outcome field. Displayed Random Forest model scores are uncalibrated outputs, not actual placement chances; predictions are estimates, not guarantees.
 
 ### Dashboard usage
 
