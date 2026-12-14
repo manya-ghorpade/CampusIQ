@@ -5,8 +5,14 @@ import streamlit as st
 from database.db import initialize, connect, frame
 from services.upload_service import read_upload, validate_frame
 from agents.supervisor import run_workflow
-from config.settings import DATABASE_PATH, MAX_UPLOAD_MB, PLACEMENT_MODEL_PATH
-from ml.train_model import load_feature_metadata
+from config.settings import DATABASE_PATH, MAX_UPLOAD_MB
+from ml.train_model import (
+    activate_model_version,
+    adopt_legacy_model,
+    load_model_management_info,
+    load_pinned_feature_metadata,
+    rollback_active_model,
+)
 from utils.analytics_display import analytics_status_label
 from utils.search_ui_state import run_student_search_attempt
 from utils.student_search_display import format_student_search_results
@@ -222,6 +228,8 @@ elif page=="Placement Prediction":
         except Exception as e: st.error(f"Training unavailable: {e}")
     m=st.session_state.get("model_metrics")
     if m:
+        if m.get("model_status")=="candidate":
+            st.info(f"Validated model candidate {m.get('model_id')} was saved. Activate it in Model Management before it becomes the active prediction model.")
         st.caption(f"Holdout evaluation · {m['test_size']} test records · test-set majority-class baseline {m['baseline_accuracy']:.1%}")
         metric_cols=st.columns(5)
         for col,label,key in zip(metric_cols,["Accuracy","Balanced accuracy","Macro precision","Macro recall","Macro F1"],["accuracy","balanced_accuracy","precision_macro","recall_macro","f1_macro"]):
@@ -252,11 +260,80 @@ elif page=="Placement Prediction":
             st.warning(m["feature_importance_error"])
         st.caption(m.get("feature_importance_note","Importance is exploratory and does not establish causation."))
         st.caption("Holdout metrics are estimates from records kept separate during evaluation. The deployment model is fitted afterward on all eligible records; its training fit is not test performance.")
-    model_path=PLACEMENT_MODEL_PATH
-    if model_path.exists() and not df.empty:
+    st.subheader("Model Management")
+    management={"active":None,"versions":[]}
+    active_info=None
+    active_id=None
+    try:
+        management=load_model_management_info()
+        active_info=management.get("active")
+        active_id=active_info.get("active_model_id") if active_info and active_info.get("ok") else None
+        if active_info:
+            active_columns=st.columns(4)
+            active_columns[0].metric("Active model ID",active_info.get("active_model_id","unknown"))
+            active_columns[1].metric("Integrity", "Valid" if active_info.get("ok") else "Failed")
+            metadata=active_info.get("metadata") or {}
+            active_columns[2].metric("Training rows",metadata.get("training_rows","unknown"))
+            active_columns[3].metric("Model type",metadata.get("model_type","unknown"))
+            st.caption(f"Trained: {metadata.get('trained_at_utc','unknown')} · Activated: {active_info.get('activated_at_utc','unknown')}")
+            if not active_info.get("ok"):
+                st.error(active_info.get("message","Active model integrity check failed."))
+            if metadata.get("evaluation_metrics"):
+                em=metadata["evaluation_metrics"]
+                st.caption(f"Saved holdout metrics · accuracy {em.get('accuracy',0):.1%} · balanced accuracy {em.get('balanced_accuracy',0):.1%} · macro F1 {em.get('f1_macro',0):.1%}")
+        versions=management.get("versions",[])
+        if versions:
+            st.dataframe(pd.DataFrame([
+                {"Model ID":item["model_id"],"Status":item["status"],"Active":item["active"],"Integrity":item["integrity"],"Trained UTC":item["trained_at_utc"],"Type":item["model_type"],"Training rows":item["training_rows"]}
+                for item in versions
+            ]),hide_index=True,use_container_width=True)
+        legacy_pending=next((item for item in versions if item["model_id"]=="legacy-unregistered"),None)
+        if legacy_pending:
+            st.warning("A legacy model is present but has not been read or enrolled. Enrollment copies it to a version file, verifies its checksum, then validates it as a trusted local joblib artifact; the original file is preserved.")
+            trust_legacy=st.checkbox("I trust this existing local model artifact and want to enroll it",key="trust_legacy_model")
+            if st.button("Validate and migrate legacy model",disabled=not trust_legacy,key="migrate_legacy_model"):
+                try:
+                    migrated_id=adopt_legacy_model()
+                    if migrated_id:
+                        st.session_state["prediction_model_id"]=migrated_id
+                        st.success(f"Legacy model enrolled as {migrated_id}.")
+                        st.rerun()
+                    else:
+                        st.error("No legacy model artifact was found.")
+                except Exception as migration_error:
+                    st.error(f"Legacy model validation failed: {migration_error}. The original artifact was left untouched.")
+        candidates=[item for item in versions if item["status"]=="available" and item["integrity"]=="valid" and not item["active"]]
+        if candidates:
+            candidate_ids=[item["model_id"] for item in candidates]
+            selected=st.selectbox("Model version to activate",candidate_ids,key="activate_model_id")
+            confirm_activate=st.checkbox("I confirm activation of this model version",key="confirm_model_activation")
+            if st.button("Activate selected model",disabled=not confirm_activate,key="activate_model_button"):
+                manifest=activate_model_version(selected)
+                st.session_state["prediction_model_id"]=manifest["model_id"]
+                st.success(f"Activated model {manifest['model_id']}.")
+                st.rerun()
+        if active_info and active_info.get("previous_model_id"):
+            confirm_rollback=st.checkbox("I confirm rollback to the previous active model",key="confirm_model_rollback")
+            if st.button("Roll back active model",disabled=not confirm_rollback,key="rollback_model_button"):
+                manifest=rollback_active_model()
+                st.session_state["prediction_model_id"]=manifest["model_id"]
+                st.success(f"Rolled back to model {manifest['model_id']}.")
+                st.rerun()
+    except Exception as e:
+        st.error(f"Model management could not read the registry: {e}")
+
+    if active_id and active_info and active_info.get("ok"):
         try:
-            features,metadata=load_feature_metadata(model_path)
-            with st.form("predict"):
+            if "prediction_model_id" not in st.session_state:
+                st.session_state["prediction_model_id"]=active_id
+            pinned_model_id=st.session_state["prediction_model_id"]
+            if pinned_model_id!=active_id:
+                st.warning(f"This prediction form is pinned to model {pinned_model_id}; active model is now {active_id}.")
+                if st.button("Use current active model for a new prediction",key="refresh_pinned_model"):
+                    st.session_state["prediction_model_id"]=active_id
+                    st.rerun()
+            features,metadata=load_pinned_feature_metadata(pinned_model_id)
+            with st.form(f"predict-{pinned_model_id}"):
                 vals={}
                 for name in features:
                     spec=metadata.get(name,{})
@@ -272,7 +349,7 @@ elif page=="Placement Prediction":
                             vals[name]=st.text_input(name)
                 go=st.form_submit_button("Estimate placement outcome")
             if go:
-                state=run_workflow("prediction",action="predict",features=vals)
+                state=run_workflow("prediction",action="predict",features=vals,model_id=pinned_model_id)
                 if state.get("workflow_status")!="completed":
                     st.error(state.get("error_message","Prediction workflow failed.")); st.stop()
                 result=state.get("agent_output",{}).get("prediction_result",{})
@@ -284,8 +361,8 @@ elif page=="Placement Prediction":
                     st.caption("Scores are uncalibrated Random Forest outputs, not actual placement chances.")
                 st.caption(result["note"])
         except Exception as e: st.warning(f"Prediction form unavailable: {e}")
-    elif not model_path.exists():
-        st.info("Train a model to enable placement estimates.")
+    elif not active_id:
+        st.info("Select and activate a validated model version in Model Management to enable placement estimates.")
 elif page=="Historical Analytics":
     st.title("Historical analytics")
     s=snapshots()

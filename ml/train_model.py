@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import os
+import platform
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -22,8 +24,25 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
-from config.settings import PLACEMENT_MODEL_PATH
+from config.settings import MODEL_RETAIN_PREVIOUS_VERSIONS, PLACEMENT_MODEL_PATH
 from database.db import frame as database_frame
+from ml.model_registry import (
+    ModelRegistryError,
+    activate_model,
+    ensure_legacy_registered,
+    get_active_model_info,
+    list_model_versions,
+    load_active_model,
+    load_model_version,
+    model_id_now,
+    prune_model_versions,
+    register_model,
+    rollback_model,
+    sha256_file,
+    store_paths,
+    utc_now,
+    verify_model_integrity,
+)
 
 
 MODEL_PATH = PLACEMENT_MODEL_PATH
@@ -39,6 +58,12 @@ FEATURE_ALIASES = {
     "degree_t": ("degree_t", "degree_type"),
     "mba_p": ("mba_p",),
 }
+
+
+def _paths_for_store(model_store=None):
+    root = Path(model_store) if model_store is not None else MODEL_PATH.parent
+    legacy = MODEL_PATH if root.resolve() == MODEL_PATH.parent.resolve() else root / MODEL_PATH.name
+    return store_paths(root, legacy)
 
 
 def _column_lookup(data: pd.DataFrame) -> dict[str, object]:
@@ -197,8 +222,123 @@ def _importance(model: Pipeline) -> dict[str, float]:
     }
 
 
-def train(data=None, model_path=MODEL_PATH):
-    data = database_frame() if data is None else data.copy(deep=True)
+def _safe_dataset_provenance(provenance, *, from_database: bool) -> dict:
+    if provenance is None:
+        return {
+            "source": "active_database" if from_database else "provided_dataframe",
+            "upload_snapshot_ids": "unknown",
+            "snapshot_timestamps": "unknown",
+        }
+    if not isinstance(provenance, dict):
+        raise ValueError("Dataset provenance must be a metadata mapping.")
+    source = provenance.get("source")
+    allowed_sources = {"active_database", "provided_dataframe", "upload_snapshot", "unknown"}
+    safe = {"source": source if isinstance(source, str) and source in allowed_sources else "unknown"}
+    upload_ids = provenance.get("upload_snapshot_ids")
+    safe["upload_snapshot_ids"] = (
+        list(upload_ids[:100])
+        if isinstance(upload_ids, (list, tuple))
+        and all(isinstance(value, int) and not isinstance(value, bool) and value > 0 for value in upload_ids)
+        else "unknown"
+    )
+    timestamps = provenance.get("snapshot_timestamps")
+    safe_timestamps = []
+    if isinstance(timestamps, (list, tuple)) and all(isinstance(value, str) for value in timestamps):
+        try:
+            safe_timestamps = [
+                datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                for value in timestamps[:100]
+            ]
+        except ValueError:
+            safe_timestamps = []
+    safe["snapshot_timestamps"] = safe_timestamps if safe_timestamps else "unknown"
+    return safe
+
+
+def _write_external_manifest(model_path: Path, model_id: str, metrics: dict) -> None:
+    import json
+
+    manifest = {
+        "manifest_version": 1,
+        "model_id": model_id,
+        "artifact": model_path.name,
+        "sha256": sha256_file(model_path),
+        "metadata_version": 1,
+        "metrics": metrics,
+    }
+    sidecar = model_path.with_suffix(model_path.suffix + ".manifest.json")
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(prefix=f".{sidecar.stem}-", suffix=".tmp", dir=sidecar.parent, delete=False)
+    temp_path = Path(handle.name)
+    handle.close()
+    try:
+        with open(temp_path, "w", encoding="utf-8") as stream:
+            json.dump(manifest, stream, default=str, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, sidecar)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_external_artifact(model_path: Path) -> dict:
+    import json
+    import joblib
+
+    sidecar = model_path.with_suffix(model_path.suffix + ".manifest.json")
+    if not sidecar.is_file():
+        raise ModelRegistryError("Model has no trusted checksum manifest. Import it through the model manager first.")
+    try:
+        manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ModelRegistryError(f"Model checksum manifest is unreadable: {exc}") from exc
+    if manifest.get("manifest_version") != 1 or manifest.get("artifact") != model_path.name:
+        raise ModelRegistryError("Model checksum manifest is malformed or refers to another artifact.")
+    if sha256_file(model_path) != manifest.get("sha256"):
+        raise ModelRegistryError("Model artifact checksum does not match its trusted manifest.")
+    try:
+        bundle = joblib.load(model_path)
+    except Exception as exc:
+        raise ModelRegistryError(f"Model artifact could not be loaded after checksum verification: {exc}") from exc
+    return bundle
+
+
+def _metadata_for_bundle(model_id: str, bundle: dict, metrics: dict, features: list[object], target, metadata: dict, rows: int, provenance: dict) -> dict:
+    import joblib
+    import sklearn
+
+    forest = bundle["model"].named_steps["rf"]
+    return {
+        "metadata_version": 1,
+        "model_id": model_id,
+        "trained_at_utc": utc_now(),
+        "model_type": type(forest).__name__,
+        "model_configuration": {
+            "n_estimators": forest.n_estimators,
+            "class_weight": forest.class_weight,
+            "random_state": forest.random_state,
+        },
+        "features": [str(feature) for feature in features],
+        "feature_metadata": metadata,
+        "target": str(target),
+        "training_rows": int(rows),
+        "evaluation_metrics": metrics,
+        "class_distribution": metrics["eligible_class_distribution"],
+        "python_version": platform.python_version(),
+        "dependency_versions": {
+            "scikit_learn": sklearn.__version__,
+            "numpy": np.__version__,
+            "pandas": pd.__version__,
+            "joblib": joblib.__version__,
+        },
+        "dataset_provenance": provenance,
+    }
+
+
+def train(data=None, model_path=None, *, model_store=None, dataset_provenance=None):
+    from_database = data is None
+    data = database_frame() if from_database else data.copy(deep=True)
     if data.empty:
         raise ValueError("No student records are available for model training.")
     target = _find_target(data)
@@ -274,15 +414,32 @@ def train(data=None, model_path=MODEL_PATH):
         metrics["feature_importance_error"] = f"Feature importance could not be extracted: {type(exc).__name__}: {exc}"
 
     metadata = _feature_metadata(X, features, numeric)
+    model_id = model_id_now()
+    metrics["model_id"] = model_id
     bundle = {
         "artifact_version": 2,
+        "model_id": model_id,
         "model": deployment_model,
         "features": [str(feature) for feature in features],
         "target": str(target),
         "feature_metadata": metadata,
         "metrics": metrics,
     }
-    _atomic_save(bundle, Path(model_path))
+    if model_path is not None:
+        # Preserve the explicit-path API used by existing local integrations and tests.
+        target_path = Path(model_path)
+        _atomic_save(bundle, target_path)
+        _write_external_manifest(target_path, model_id, metrics)
+        metrics["model_path"] = str(target_path)
+    else:
+        paths = _paths_for_store(model_store)
+        provenance = _safe_dataset_provenance(dataset_provenance, from_database=from_database)
+        artifact_metadata = _metadata_for_bundle(model_id, bundle, metrics, features, target, metadata, len(eligible), provenance)
+        register_model(bundle, artifact_metadata, paths["root"], legacy_path=paths["legacy"])
+        prune_model_versions(paths["root"], MODEL_RETAIN_PREVIOUS_VERSIONS)
+        metrics["model_status"] = "candidate"
+        metrics["model_path"] = str(paths["versions"] / f"{model_id}.joblib")
+        metrics["activation_required"] = True
     return metrics
 
 
@@ -309,16 +466,55 @@ def _legacy_metadata(bundle: dict) -> dict[str, dict]:
     return metadata
 
 
-def load_feature_metadata(model_path=MODEL_PATH) -> tuple[list[str], dict[str, dict]]:
-    import joblib
-
-    path = Path(model_path)
-    if not path.exists():
-        raise FileNotFoundError(f"No trained placement model was found at {path}.")
-    bundle = joblib.load(path)
+def load_feature_metadata(model_path=None, *, model_id=None, model_store=None) -> tuple[list[str], dict[str, dict]]:
+    if model_path is None:
+        root = model_store or MODEL_PATH.parent
+        if model_id is None:
+            paths = _paths_for_store(root)
+            _, bundle, _ = load_active_model(paths["root"], paths["legacy"])
+        else:
+            paths = _paths_for_store(root)
+            bundle, _ = load_model_version(model_id, paths["root"], paths["legacy"])
+    else:
+        path = Path(model_path)
+        if not path.exists():
+            raise FileNotFoundError(f"No trained placement model was found at {path}.")
+        bundle = _load_external_artifact(path)
+        from ml.model_registry import _validate_bundle
+        bundle = _validate_bundle(bundle, allow_legacy=True)
     features = list(bundle.get("features", []))
     metadata = bundle.get("feature_metadata") or _legacy_metadata(bundle)
     return features, metadata
+
+
+def load_pinned_feature_metadata(model_id: str, model_store=None) -> tuple[list[str], dict[str, dict]]:
+    return load_feature_metadata(model_id=model_id, model_store=model_store)
+
+
+def load_model_management_info(model_store=None) -> dict:
+    root = model_store or MODEL_PATH.parent
+    return {
+        "active": get_active_model_info(root),
+        "versions": list_model_versions(root),
+        "legacy_path": str(MODEL_PATH),
+    }
+
+
+def activate_model_version(model_id: str, model_store=None) -> dict:
+    return activate_model(model_id, model_store or MODEL_PATH.parent)
+
+
+def rollback_active_model(model_store=None) -> dict:
+    return rollback_model(model_store or MODEL_PATH.parent)
+
+
+def prune_old_model_versions(retain_previous: int = MODEL_RETAIN_PREVIOUS_VERSIONS, model_store=None) -> list[str]:
+    return prune_model_versions(model_store or MODEL_PATH.parent, retain_previous)
+
+
+def adopt_legacy_model(model_store=None) -> str | None:
+    paths = _paths_for_store(model_store)
+    return ensure_legacy_registered(paths["root"], paths["legacy"])
 
 
 def _is_missing_input(value) -> bool:
@@ -374,13 +570,24 @@ def _validated_prediction_inputs(features: dict, required: list[str], metadata: 
     return values, warnings
 
 
-def predict(features, model_path=MODEL_PATH):
-    import joblib
-
-    path = Path(model_path)
-    if not path.exists():
-        raise FileNotFoundError(f"No trained placement model was found at {path}.")
-    bundle = joblib.load(path)
+def predict(features, model_path=None, *, model_id=None, model_store=None):
+    loaded_model_id = model_id
+    if model_path is not None:
+        path = Path(model_path)
+        if not path.exists():
+            raise FileNotFoundError(f"No trained placement model was found at {path}.")
+        bundle = _load_external_artifact(path)
+        from ml.model_registry import _validate_bundle
+        bundle = _validate_bundle(bundle, allow_legacy=True)
+        loaded_model_id = bundle.get("model_id")
+    else:
+        root = model_store or MODEL_PATH.parent
+        if model_id is None:
+            paths = _paths_for_store(root)
+            loaded_model_id, bundle, _ = load_active_model(paths["root"], paths["legacy"])
+        else:
+            paths = _paths_for_store(root)
+            bundle, _ = load_model_version(model_id, paths["root"], paths["legacy"])
     required = list(bundle["features"])
     metadata = bundle.get("feature_metadata") or _legacy_metadata(bundle)
     values, warnings = _validated_prediction_inputs(features, required, metadata)
@@ -389,6 +596,7 @@ def predict(features, model_path=MODEL_PATH):
     prediction = model.predict(input_frame)[0]
     result = {
         "prediction": str(prediction),
+        "model_id": loaded_model_id or bundle.get("model_id", "unknown"),
         "note": "This is a model estimate, not a guarantee. Model scores are uncalibrated outputs, not actual placement chances.",
         "warnings": warnings,
     }
